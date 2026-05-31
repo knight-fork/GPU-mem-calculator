@@ -145,7 +145,8 @@ class InferenceConfig:
     seq_len: int = 4096  # prompt + generation total
     weight_dtype: str | None = None  # default: spec.torch_dtype (or quantized)
     kv_dtype: str = "fp16"
-    serving_overhead_frac: float = 0.10  # vLLM-style pre-reservation slack
+    serving_overhead_frac: float = 0.0  # frac of VRAM reserved by vLLM/TensorRT-LLM
+    vram_per_gpu_bytes: int = 80 * (1024 ** 3)  # used to compute the slack absolutely
     num_gpus: int = 1
     tensor_parallel: int = 1  # TP degree (must divide num_gpus)
     pipeline_parallel: int = 1  # PP degree
@@ -310,7 +311,10 @@ def estimate_inference(spec: ModelSpec, cfg: InferenceConfig) -> EstimateResult:
     weights_per_gpu = weights_total // parallel_div
 
     # KV cache: 2 * n_layers * n_kv_heads * head_dim * seq * batch * dtype_bytes
-    # KV cache is sharded by TP (heads split) and PP (layers split), so /TP/PP
+    # KV cache is sharded by TP (heads split) and PP (layers split). Critical
+    # caveat: KV cannot be sharded across more ranks than there are KV heads —
+    # vLLM and TensorRT-LLM replicate KV across the extra ranks instead. So
+    # the effective KV-TP shard is capped at num_key_value_heads.
     kv_dtype_bytes = _dtype_bytes(cfg.kv_dtype)
     kv_total = int(
         2
@@ -321,7 +325,9 @@ def estimate_inference(spec: ModelSpec, cfg: InferenceConfig) -> EstimateResult:
         * cfg.batch_size
         * kv_dtype_bytes
     )
-    kv_per_gpu = kv_total // parallel_div
+    effective_kv_tp = min(cfg.tensor_parallel, max(1, spec.num_key_value_heads))
+    kv_div = max(1, effective_kv_tp * cfg.pipeline_parallel)
+    kv_per_gpu = kv_total // kv_div
 
     # Activations (small for inference): scratch ~ 2 * batch * seq * hidden * dtype
     # plus a logits buffer for the generation step (vocab × hidden × dtype, batch wise)
@@ -330,10 +336,13 @@ def estimate_inference(spec: ModelSpec, cfg: InferenceConfig) -> EstimateResult:
         + cfg.batch_size * spec.vocab_size * bpw
     ) // max(1, cfg.tensor_parallel)
 
-    # CUDA / runtime overhead floor (~1 GiB) + serving slack
+    # CUDA / runtime overhead floor (~1 GiB)
     cuda_overhead = 1 * (1024 ** 3)
-    subtotal = weights_per_gpu + kv_per_gpu + act_per_gpu + cuda_overhead
-    serving = int(subtotal * cfg.serving_overhead_frac)
+    # Serving slack: vLLM/TensorRT-LLM pre-reserve `frac * VRAM`. This is the
+    # gpu_memory_utilization knob on vLLM. It is a fraction of *total VRAM*,
+    # not of currently-used memory — that's the whole point: slack scales
+    # with the GPU, not with what your model happens to use.
+    serving = int(cfg.vram_per_gpu_bytes * cfg.serving_overhead_frac)
 
     res.per_gpu_buckets = {
         "Weights": weights_per_gpu,
@@ -355,6 +364,11 @@ def estimate_inference(spec: ModelSpec, cfg: InferenceConfig) -> EstimateResult:
     if spec.quantization:
         method = spec.quantization.get("quant_method") or spec.quantization.get("method") or "quantized"
         res.notes.append(f"Checkpoint is {method}; weight precision read from quantization_config.")
+    if cfg.tensor_parallel > spec.num_key_value_heads >= 1:
+        res.notes.append(
+            f"TP={cfg.tensor_parallel} exceeds num_kv_heads={spec.num_key_value_heads}; "
+            f"KV cache is replicated across the extra ranks (frameworks can't shard KV further)."
+        )
     return res
 
 

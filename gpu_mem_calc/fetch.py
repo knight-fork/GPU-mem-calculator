@@ -128,16 +128,28 @@ def fetch_model_spec(repo_id: str, token: str | None = None) -> ModelSpec:
         )
 
     archs = config.get("architectures") or []
-    n_layers = int(config.get("num_hidden_layers") or config.get("n_layer") or 0)
-    hidden = int(config.get("hidden_size") or config.get("d_model") or 0)
-    n_heads = int(config.get("num_attention_heads") or config.get("n_head") or 0)
-    n_kv = int(config.get("num_key_value_heads") or n_heads)
-    head_dim = int(config.get("head_dim") or (hidden // n_heads if n_heads else 0))
-    inter = int(config.get("intermediate_size") or config.get("ffn_dim") or (4 * hidden))
-    vocab = int(config.get("vocab_size") or 0)
-    tie = bool(config.get("tie_word_embeddings", False))
-    max_pos = int(config.get("max_position_embeddings") or config.get("n_positions") or 4096)
-    dtype = str(config.get("torch_dtype") or "bfloat16")
+
+    # Multimodal models (e.g. Kimi-VL, LLaVA, Qwen-VL) put the text decoder's
+    # transformer dims under a nested config — typically `text_config`,
+    # `language_config`, or `llm_config`. The top-level config has 0 layers.
+    text_cfg = config
+    if int(config.get("num_hidden_layers") or 0) == 0:
+        for nested_key in ("text_config", "language_config", "llm_config", "decoder", "language_model"):
+            nested = config.get(nested_key)
+            if isinstance(nested, dict) and int(nested.get("num_hidden_layers") or 0) > 0:
+                text_cfg = nested
+                break
+
+    n_layers = int(text_cfg.get("num_hidden_layers") or text_cfg.get("n_layer") or 0)
+    hidden = int(text_cfg.get("hidden_size") or text_cfg.get("d_model") or 0)
+    n_heads = int(text_cfg.get("num_attention_heads") or text_cfg.get("n_head") or 0)
+    n_kv = int(text_cfg.get("num_key_value_heads") or n_heads)
+    head_dim = int(text_cfg.get("head_dim") or (hidden // n_heads if n_heads else 0))
+    inter = int(text_cfg.get("intermediate_size") or text_cfg.get("ffn_dim") or (4 * hidden))
+    vocab = int(text_cfg.get("vocab_size") or config.get("vocab_size") or 0)
+    tie = bool(text_cfg.get("tie_word_embeddings", config.get("tie_word_embeddings", False)))
+    max_pos = int(text_cfg.get("max_position_embeddings") or config.get("max_position_embeddings") or text_cfg.get("n_positions") or 4096)
+    dtype = str(text_cfg.get("torch_dtype") or config.get("torch_dtype") or "bfloat16")
 
     spec = ModelSpec(
         repo_id=repo_id,
@@ -155,16 +167,18 @@ def fetch_model_spec(repo_id: str, token: str | None = None) -> ModelSpec:
         raw_config=config,
     )
 
-    # MoE detection + field mapping
-    is_moe, n_experts_key, moe_inter_key, shared_key = _detect_moe(config)
+    # MoE detection + field mapping. Some multimodal configs hide MoE under
+    # text_config too — try the nested config first, then the top-level.
+    moe_src = text_cfg if any(k in text_cfg for k in ("num_local_experts", "num_experts", "n_routed_experts")) else config
+    is_moe, n_experts_key, moe_inter_key, shared_key = _detect_moe(moe_src)
     if is_moe:
         spec.is_moe = True
-        spec.num_experts = int(config.get(n_experts_key, 0)) if n_experts_key else 0
-        spec.num_experts_per_tok = int(config.get("num_experts_per_tok") or config.get("moe_top_k") or 2)
+        spec.num_experts = int(moe_src.get(n_experts_key, 0)) if n_experts_key else 0
+        spec.num_experts_per_tok = int(moe_src.get("num_experts_per_tok") or moe_src.get("moe_top_k") or 2)
         if moe_inter_key:
-            spec.moe_intermediate_size = int(config.get(moe_inter_key) or 0)
-        if shared_key and shared_key in config:
-            v = config[shared_key]
+            spec.moe_intermediate_size = int(moe_src.get(moe_inter_key) or 0)
+        if shared_key and shared_key in moe_src:
+            v = moe_src[shared_key]
             # DeepSeek's n_shared_experts is a count; Qwen's *_intermediate_size is a width.
             # We store as count when small; otherwise treat as width and approximate count.
             if isinstance(v, int) and v < 64:
@@ -174,8 +188,8 @@ def fetch_model_spec(repo_id: str, token: str | None = None) -> ModelSpec:
                 spec.n_shared_experts = 1
                 # Stash width on raw_config so estimator can use it
                 spec.raw_config["_shared_expert_intermediate_size"] = int(v)
-        spec.first_k_dense_replace = int(config.get("first_k_dense_replace") or 0)
-        spec.moe_layer_freq = int(config.get("moe_layer_freq") or 1)
+        spec.first_k_dense_replace = int(moe_src.get("first_k_dense_replace") or 0)
+        spec.moe_layer_freq = int(moe_src.get("moe_layer_freq") or 1)
 
     # Quantization
     qc = config.get("quantization_config")
